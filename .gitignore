@@ -6,8 +6,19 @@ hot/
 **.o
 **/ols.json
 **.mp4
+**.srt
 **.jpg
 # **/analysis.json
 # **/sheet.html
 /collector
 /collector.exe
+# reconstruct: COLMAP database, models, undistorted images (rebuilt)
+recon/
+*.db
+*.SRT
+*.ply
+
+# Brush GPU tuning cache
+target/
+# private test flight: stays local
+missions/home/

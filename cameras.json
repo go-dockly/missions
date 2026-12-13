@@ -1,0 +1,18 @@
+{
+  "dji f/1.7 1920x1080": {
+    "model": "SIMPLE_RADIAL",
+    "width": 1920,
+    "height": 1080,
+    "params": [
+      1412.0001666533303,
+      960,
+      540,
+      0.03569426999427425
+    ],
+    "learned_from": "missions/home",
+    "registered": 405,
+    "images": 418,
+    "reprojection_px": 0.898996,
+    "updated": "2026-12-12T22:16:12.189388Z"
+  }
+}

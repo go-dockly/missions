@@ -56,6 +56,7 @@ func runExtract(args []string) error {
 	categoryOverride := flags.String("category", "", "category override")
 	includeHistorical := flags.Bool("include-historical", false, "include historical footage")
 	recursive := flags.Bool("recursive", true, "walk input recursively")
+	keepGPS := flags.Bool("keep-gps", false, "store the telemetry's median position (left out by default: datasets are public)")
 	prune := flags.Bool("prune", false, "remove manifest sources (and their frames) whose video is not under --input")
 	ffmpeg := flags.String("ffmpeg", "ffmpeg", "ffmpeg executable")
 	ffprobe := flags.String("ffprobe", "ffprobe", "ffprobe executable")
@@ -215,6 +216,12 @@ func runExtract(args []string) error {
 				source.CutsDetected = true
 				fmt.Printf("  %d cut(s)\n", len(found))
 			}
+		}
+		if t, err := readTelemetry(*ffmpeg, *ffprobe, video, *keepGPS); err != nil {
+			fmt.Fprintf(os.Stderr, "  telemetry: %v\n", err)
+		} else if t != nil {
+			source.Telemetry = t
+			fmt.Printf("  %s\n", telemetryLine(t))
 		}
 		manifest.Sources = append(manifest.Sources, source)
 

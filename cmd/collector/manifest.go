@@ -36,6 +36,8 @@ type SourceRecord struct {
 	// CutsDetected tells "no cuts" apart from "never looked" (older manifests).
 	CutsMS       []int64 `json:"cuts_ms,omitempty"`
 	CutsDetected bool    `json:"cuts_detected,omitempty"`
+	// Drone telemetry, summarised (telemetry.go); nil when the video has none.
+	Telemetry *Telemetry `json:"telemetry,omitempty"`
 }
 
 type Manifest struct {
