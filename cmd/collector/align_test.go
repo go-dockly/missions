@@ -100,6 +100,12 @@ func TestAlignOrbit(t *testing.T) {
 	if math.Abs(a.Sim3.S-3.7) > 0.05 {
 		t.Errorf("scale %.4f, want 3.7", a.Sim3.S)
 	}
+	if a.Centre != "where the cameras look" {
+		t.Errorf("centre %q", a.Centre)
+	}
+	if math.Abs(a.FlightRadius-25) > 0.5 {
+		t.Errorf("flight radius %.2f m, want the orbit's 25", a.FlightRadius)
+	}
 	// Aligned: y = -height above take-off, distances in metres.
 	for i, im := range images {
 		p := a.Sim3.apply(im.c)
@@ -141,6 +147,9 @@ func TestAlignStraightFlight(t *testing.T) {
 	}
 	if !strings.HasPrefix(a.From, "mean camera up") {
 		t.Errorf("one heading should fall back to the mean camera up: %q", a.From)
+	}
+	if a.Centre != "the cameras' centroid" {
+		t.Errorf("parallel views have no common target: centre %q", a.Centre)
 	}
 	// Tilted by the mean pitch, but the right way up, and the telemetry
 	// still scales it.
@@ -221,9 +230,9 @@ func TestAlignPly(t *testing.T) {
 	// 90 degrees about x: y -> z, z -> -y; scale 2; shift (10, 0, -1).
 	tr := Sim3{S: 2, R: quat{math.Cos(math.Pi / 4), math.Sin(math.Pi / 4), 0, 0}, T: vec3{10, 0, -1}}
 	var out bytes.Buffer
-	n, err := alignPly(bufio.NewReader(bytes.NewReader(splatPLY(t, in, ""))), &out, tr)
-	if err != nil || n != 2 {
-		t.Fatalf("n %d, %v", n, err)
+	st, err := alignPly(bufio.NewReader(bytes.NewReader(splatPLY(t, in, ""))), &out, tr, plyCrop{})
+	if err != nil || st.in != 2 {
+		t.Fatalf("n %d, %v", st.in, err)
 	}
 	r := bufio.NewReader(&out)
 	for {
@@ -272,7 +281,7 @@ func TestAlignPlyRejects(t *testing.T) {
 		"no scales":  "ply\nformat binary_little_endian 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n",
 		"mesh first": "ply\nformat binary_little_endian 1.0\nelement face 1\nproperty list uchar int vertex_indices\nelement vertex 0\nend_header\n",
 	} {
-		if _, err := alignPly(bufio.NewReader(strings.NewReader(ply)), io.Discard, tr); err == nil {
+		if _, err := alignPly(bufio.NewReader(strings.NewReader(ply)), io.Discard, tr, plyCrop{}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -337,5 +346,72 @@ func TestAlignSurvivesCrashes(t *testing.T) {
 		if p := a.Sim3.apply(im.c); math.Abs(p[1]+truth[i][2]) > 0.2 {
 			t.Fatalf("camera %d at y %.2f, want %.2f", i, p[1], -truth[i][2])
 		}
+	}
+}
+
+func TestAlignPlyCrop(t *testing.T) {
+	logit := func(a float64) float32 { return float32(math.Log(a / (1 - a))) }
+	in := []splatRec{
+		{X: 1, Y: -2, Z: 1, Op: logit(0.9), S0: float32(math.Log(0.1)), R0: 1},   // kept
+		{X: 30, Y: 0, Z: 0, Op: logit(0.9), S0: float32(math.Log(0.1)), R0: 1},   // the neighbour's
+		{X: 0, Y: -50, Z: 2, Op: logit(0.9), S0: float32(math.Log(0.1)), R0: 1},  // high above: radius is horizontal
+		{X: 2, Y: 0, Z: 2, Op: logit(0.9), S0: float32(math.Log(4)), R0: 1},      // a background blob
+		{X: -1, Y: 0, Z: -1, Op: logit(0.01), S0: float32(math.Log(0.1)), R0: 1}, // a floater
+		{X: 0, Y: 0, Z: 8, Op: logit(0.5), S1: float32(math.Log(0.3)), R0: 1},    // kept
+	}
+	// scale 2: the radius and size limits apply in the aligned metres
+	tr := Sim3{S: 2, R: quat{1, 0, 0, 0}}
+	var out bytes.Buffer
+	st, err := alignPly(bufio.NewReader(bytes.NewReader(splatPLY(t, in, ""))), &out, tr,
+		plyCrop{radius: 20, maxSize: 3, minOpacity: 0.05})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.in != 6 || st.kept != 3 || st.far != 1 || st.large != 1 || st.faint != 1 {
+		t.Fatalf("stats %+v", st)
+	}
+	r := bufio.NewReader(&out)
+	count := -1
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Sscanf(line, "element vertex %d", &count)
+		if line == "end_header\n" {
+			break
+		}
+	}
+	if count != 3 {
+		t.Fatalf("header says %d splats, want 3", count)
+	}
+	got := make([]splatRec, 3)
+	if err := binary.Read(r, binary.LittleEndian, got); err != nil {
+		t.Fatal(err)
+	}
+	if got[0].X != 2 || got[1].Y != -100 || got[2].Z != 16 {
+		t.Errorf("kept %v %v %v", got[0].X, got[1].Y, got[2].Z)
+	}
+	if rest, _ := io.ReadAll(r); len(rest) != 0 {
+		t.Errorf("%d bytes after the splats", len(rest))
+	}
+}
+
+func TestAlignPlyRadiusAuto(t *testing.T) {
+	dir := t.TempDir()
+	in := filepath.Join(dir, "s.ply")
+	os.WriteFile(in, splatPLY(t, []splatRec{{X: 1, R0: 1}, {X: 40, R0: 1}}, ""), 0o644)
+	sim3 := filepath.Join(dir, "aligned.sim3")
+	os.WriteFile(sim3, []byte(Sim3{S: 1, R: quat{1, 0, 0, 0}}.String()), 0o644)
+	if err := runAlignPly([]string{"--in", in, "--sim3", sim3, "--radius", "auto"}); err == nil {
+		t.Error("auto without a report accepted")
+	}
+	writeJSON(filepath.Join(dir, "report.json"), ReconstructReport{Alignment: &Alignment{FlightRadius: 10}})
+	if err := runAlignPly([]string{"--in", in, "--sim3", sim3, "--radius", "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, "s.aligned.ply"))
+	if !bytes.Contains(data, []byte("element vertex 1\n")) {
+		t.Error("auto radius (12) did not drop the splat at 40")
 	}
 }

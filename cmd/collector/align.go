@@ -196,6 +196,10 @@ type Alignment struct {
 	Samples   int     `json:"height_samples,omitempty"`
 	ResidualM float64 `json:"height_residual_m,omitempty"`
 	Note      string  `json:"note,omitempty"`
+	// How far the flight went from its centre, after alignment (90th
+	// percentile, horizontal): what align-ply --radius auto crops around.
+	FlightRadius float64 `json:"flight_radius_p90"`
+	Centre       string  `json:"centre"` // what the origin is
 }
 
 func computeAlignment(model string, m Manifest) (Alignment, error) {
@@ -247,6 +251,15 @@ func computeAlignment(model string, m Manifest) (Alignment, error) {
 
 	// R turns up into -Y (the PLY's y points down).
 	r := rotationBetween(up, vec3{0, -1, 0})
+	// The origin goes where the cameras look, when they look at one place
+	// (an orbit around a house): that is the property's centre, and what
+	// align-ply crops around. Otherwise the cameras' centroid.
+	if look, ok := lookAt(fitImages, r); ok {
+		centre = r.transpose().mul(vec3{look[0], r.mul(centre)[1], look[1]})
+		a.Centre = "where the cameras look"
+	} else {
+		a.Centre = "the cameras' centroid"
+	}
 	rc := r.mul(centre).scale(scale)
 	t := vec3{-rc[0], -rc[1], -rc[2]}
 	if ok {
@@ -254,6 +267,13 @@ func computeAlignment(model string, m Manifest) (Alignment, error) {
 		t[1] = -offset
 	}
 	a.Sim3 = Sim3{S: scale, R: quatFromMat(r), T: t}
+	var dist []float64
+	for _, im := range fitImages {
+		p := a.Sim3.apply(im.c)
+		dist = append(dist, math.Hypot(p[0], p[2]))
+	}
+	sort.Float64s(dist)
+	a.FlightRadius = dist[len(dist)*9/10]
 	return a, nil
 }
 
@@ -338,6 +358,55 @@ func estimateUp(images []modelImage) (up vec3, rollDeg float64, level bool, keep
 	}
 	up, rollDeg, level = solve()
 	return up, rollDeg, level, keep
+}
+
+// lookAt is the point, horizontally (x, z after rotating by r), closest to
+// every camera's line of sight: the least-squares intersection of the
+// viewing rays. ok is false when the rays are close to parallel (a flight
+// past something, not around it) or meet far outside the flight, or
+// behind most cameras.
+func lookAt(images []modelImage, r mat3) ([2]float64, bool) {
+	var a00, a01, a11, b0, b1 float64
+	type ray struct{ c, d [2]float64 }
+	var rays []ray
+	for _, im := range images {
+		f := r.mul(vec3{im.r[2][0], im.r[2][1], im.r[2][2]})
+		c := r.mul(im.c)
+		h := math.Hypot(f[0], f[2])
+		if h < 0.3 { // looking almost straight down or up
+			continue
+		}
+		dx, dz := f[0]/h, f[2]/h
+		// (I - d d^T) projects onto the ray's normal
+		p00, p01, p11 := 1-dx*dx, -dx*dz, 1-dz*dz
+		a00, a01, a11 = a00+p00, a01+p01, a11+p11
+		b0 += p00*c[0] + p01*c[2]
+		b1 += p01*c[0] + p11*c[2]
+		rays = append(rays, ray{[2]float64{c[0], c[2]}, [2]float64{dx, dz}})
+	}
+	n := float64(len(rays))
+	det := a00*a11 - a01*a01
+	if len(rays) < 10 || det < 0.05*n*n { // eigenvalues of the normalised matrix both well above 0
+		return [2]float64{}, false
+	}
+	p := [2]float64{(a11*b0 - a01*b1) / det, (a00*b1 - a01*b0) / det}
+	// In front of most cameras, and within the flight's reach.
+	ahead, spread := 0, 0.0
+	var mx, mz float64
+	for _, ry := range rays {
+		mx, mz = mx+ry.c[0], mz+ry.c[1]
+	}
+	mx, mz = mx/n, mz/n
+	for _, ry := range rays {
+		if (p[0]-ry.c[0])*ry.d[0]+(p[1]-ry.c[1])*ry.d[1] > 0 {
+			ahead++
+		}
+		spread = math.Max(spread, math.Hypot(ry.c[0]-mx, ry.c[1]-mz))
+	}
+	if float64(ahead) < 0.75*n || math.Hypot(p[0]-mx, p[1]-mz) > spread {
+		return [2]float64{}, false
+	}
+	return p, true
 }
 
 // nearCameras marks the cameras within 10x the median distance of the
@@ -629,6 +698,9 @@ func (a Alignment) line() string {
 	s := fmt.Sprintf("up from %s", a.From)
 	if a.LevelDeg > 0 {
 		s += fmt.Sprintf(" (%d of %d cameras, roll %.1f° rms)", a.Level, a.Cameras, a.LevelDeg)
+	}
+	if a.Centre != "" {
+		s += "; centre " + a.Centre
 	}
 	if a.Metric {
 		s += fmt.Sprintf("; metres from %d telemetry heights (r = %.3f, ±%.2f m), take-off at y = 0", a.Samples, a.HeightFit, a.ResidualM)

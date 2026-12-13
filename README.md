@@ -144,7 +144,26 @@ The transform is written to `recon/aligned.sim3`. A splat trained before alignme
 ./collector align-ply --in export_30000.ply --sim3 missions/home/recon/aligned.sim3   # writes export_30000.aligned.ply
 ```
 
-It moves, scales and turns every splat. View-dependent colour (`f_rest_*`) is not rotated: sandtable draws the base colour only; for other viewers, train on the aligned model.
+It moves, scales and turns every splat. The origin is the point the cameras look at when the flight orbited something (their viewing rays meet), otherwise the cameras' centroid; take-off height is y = 0.
+
+### crop
+
+Training needs the whole neighbourhood: every pixel of every photo must be explained by something, and without the background the trainer puts stand-ins in front of the house. The level does not need it. `align-ply` crops after aligning:
+
+```bash
+./collector align-ply --in export_30000.ply --sim3 missions/home/recon/aligned.sim3 \
+  --radius auto --max-size 2 --min-opacity 0.05
+```
+
+| Flag | Drops |
+| --- | --- |
+| `--radius auto` or metres | splats farther from the origin than this, horizontally. `auto` is 1.2× the flight radius (90% of the cameras within it) that `reconstruct` reports |
+| `--max-size` metres | splats whose largest axis is longer: the blobs standing in for sky and far background |
+| `--min-opacity` 0..1 | splats more transparent: floaters |
+
+It says how many each dropped. Crop too tight and the edge of the property goes; check in sandtable and widen `--radius`.
+
+View-dependent colour (`f_rest_*`) is not rotated: sandtable draws the base colour only; for other viewers, train on the aligned model.
 
 Each stage records its inputs in `state.json`; a new selection or a new camera prior redoes features onwards, a new mapper setting redoes mapping onwards, `--force` redoes everything. `report.json` and the summary say how many images the model holds, in how many pieces, and what to try: extract denser, raise the overlap, or, from the telemetry, fly at more than one height.
 

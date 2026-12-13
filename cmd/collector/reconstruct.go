@@ -512,7 +512,12 @@ func printReconstruction(w io.Writer, rep ReconstructReport) {
 	}
 	fmt.Fprintf(w, "\nTrain on: %s (load the folder in Brush)\nReport:   %s\n", rep.Output, filepath.Join(filepath.Dir(rep.Output), "report.json"))
 	if rep.Alignment != nil {
-		fmt.Fprintf(w, "A splat trained before alignment: collector align-ply --in <file.ply> --sim3 %s\n", filepath.Join(filepath.Dir(rep.Output), "aligned.sim3"))
+		unit := "m"
+		if !rep.Alignment.Metric {
+			unit = "units"
+		}
+		fmt.Fprintf(w, "Flight radius: %.1f %s (90%% of cameras within it)\n", rep.Alignment.FlightRadius, unit)
+		fmt.Fprintf(w, "A trained splat, aligned and cropped to the property: collector align-ply --in <file.ply> --sim3 %s --radius auto\n", filepath.Join(filepath.Dir(rep.Output), "aligned.sim3"))
 	}
 }
 
