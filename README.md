@@ -135,8 +135,8 @@ Sources from different cameras (a drone flight and a YouTube clip) get a camera 
 
 COLMAP's model has no up and no unit; sandtable needs +Y up and metres. A drone flight has both:
 
-- **Up.** The gimbal keeps the camera from rolling, so every camera's right axis is horizontal: up is the direction perpendicular to all of them. The summary gives the cameras' roll (well under a degree for a gimbal). A flight that never turned has parallel right axes; up is then the cameras' mean up, tilted by their pitch, and the summary says so.
-- **Metres.** The telemetry's height above take-off against the cameras' heights, fitted over every image (outliers dropped). It needs a few metres of climb, and heights the 1 Hz telemetry can follow; otherwise the model stays upright but unscaled, and the summary says why. Take-off height becomes y = 0.
+- **Up.** The gimbal keeps the camera from rolling, so every camera's right axis is horizontal: up is the direction perpendicular to all of them. Frames from a crash (the drone on its side or upside down) are dropped first; the summary says how many cameras were level, and their roll (a degree or two for a gimbal). A flight that never turned has parallel right axes; up is then the cameras' mean up, tilted by their pitch, and the summary says so.
+- **Metres.** The telemetry's height above take-off against the level cameras' heights. The fit starts from the median of pairwise slopes, so a camera COLMAP misplaced after a crash cannot drag it; cameras far from the rest are left out. It needs a few metres of climb, and heights the 1 Hz telemetry can follow; otherwise the model stays upright but unscaled, and the summary says why. Take-off height becomes y = 0.
 
 The transform is written to `recon/aligned.sim3`. A splat trained before alignment needs no retraining for sandtable:
 

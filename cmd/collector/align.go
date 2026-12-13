@@ -18,12 +18,16 @@ import (
 //   - up: a gimbal keeps the camera from rolling, so every camera's right
 //     axis lies in the horizontal plane; up is the direction perpendicular
 //     to all of them (the smallest eigenvector of the sum of their outer
-//     products). The cameras' mean up vector only picks its sign. This needs
+//     products). Cameras that did roll (a crash: the drone on its side)
+//     are dropped, repeatedly, until the rest agree. The cameras' mean up
+//     vector only picks its sign. This needs
 //     the flight to have turned: with one heading the right axes are all
 //     parallel, and up is the mean camera up instead, tilted by the pitch.
-//   - scale: the telemetry's height above take-off against the cameras'
-//     heights along that up, fitted per image (least squares, outliers
-//     dropped). It also sets the origin: take-off height is 0.
+//   - scale: the telemetry's height above take-off against the level
+//     cameras' heights along that up. The fit starts from the median of
+//     pairwise slopes, so a camera COLMAP put hundreds of units away (the
+//     frame after a crash) cannot drag it, then refines by least squares
+//     without outliers. It also sets the origin: take-off height is 0.
 //
 // The result is a similarity transform x' = s R x + t in the frame of the
 // splat PLY (x right, y down, z forward, which sandtable turns into y up),
@@ -183,8 +187,10 @@ func readImagesTXT(model string) ([]modelImage, error) {
 type Alignment struct {
 	Sim3      Sim3    `json:"sim3"`
 	Up        vec3    `json:"up_in_model"`
-	From      string  `json:"up_from"`                // "level cameras" or "mean camera up"
-	LevelDeg  float64 `json:"camera_roll_rms_deg"`    // how level the cameras were
+	From      string  `json:"up_from"`             // "level cameras" or "mean camera up"
+	LevelDeg  float64 `json:"camera_roll_rms_deg"` // how level the kept cameras were
+	Level     int     `json:"level_cameras"`       // cameras used; the rest rolled
+	Cameras   int     `json:"cameras"`
 	Metric    bool    `json:"metric"`                 // scaled from telemetry heights
 	HeightFit float64 `json:"height_fit_r,omitempty"` // correlation of the fit
 	Samples   int     `json:"height_samples,omitempty"`
@@ -201,20 +207,32 @@ func computeAlignment(model string, m Manifest) (Alignment, error) {
 	if len(images) < 3 {
 		return a, errors.New("fewer than 3 cameras")
 	}
-	up, rollDeg, level := estimateUp(images)
-	a.Up, a.LevelDeg = up, rollDeg
+	up, rollDeg, level, keep := estimateUp(images)
+	a.Up, a.LevelDeg, a.Cameras = up, rollDeg, len(images)
+	for _, k := range keep {
+		if k {
+			a.Level++
+		}
+	}
 	a.From = "level cameras"
 	if !level {
 		a.From = "mean camera up (the flight hardly turned)"
 	}
 
+	// Cameras far from the rest are misplaced, not flown: leave them out of
+	// the centre and the height fit.
+	near := nearCameras(images)
 	var centre vec3
-	for _, im := range images {
-		centre = centre.add(im.c)
+	var fitImages []modelImage
+	for i, im := range images {
+		if near[i] && keep[i] {
+			centre = centre.add(im.c)
+			fitImages = append(fitImages, im)
+		}
 	}
-	centre = centre.scale(1 / float64(len(images)))
+	centre = centre.scale(1 / float64(len(fitImages)))
 
-	scale, offset, fit, ok := fitHeights(images, up, m)
+	scale, offset, fit, ok := fitHeights(fitImages, up, m)
 	if ok && scale < 0 {
 		// The telemetry is the better judge of which way is up:
 		// h = a (up.c) + b = (-a) ((-up).c) + b.
@@ -239,33 +257,142 @@ func computeAlignment(model string, m Manifest) (Alignment, error) {
 	return a, nil
 }
 
-// estimateUp: the unit vector most perpendicular to every camera's right
-// axis, signed to agree with the cameras' up. level is false when the right
-// axes do not span the horizontal (one heading all flight).
-func estimateUp(images []modelImage) (up vec3, rollDeg float64, level bool) {
-	var m mat3
-	var meanUp vec3
+// estimateUp: the unit vector most perpendicular to the right axes of the
+// level cameras, signed to agree with their up. Cameras rolled more than 4x
+// the median (at least 5°) are dropped and up found again, until no more
+// drop out; so are cameras upside down. level is false when the right axes
+// do not span the horizontal
+// (one heading all flight); keep marks the cameras used.
+func estimateUp(images []modelImage) (up vec3, rollDeg float64, level bool, keep []bool) {
+	keep = make([]bool, len(images))
+	for i := range keep {
+		keep[i] = true
+	}
+	solve := func() (vec3, float64, bool) {
+		var m mat3
+		var meanUp vec3
+		n := 0.0
+		for i, im := range images {
+			if !keep[i] {
+				continue
+			}
+			n++
+			right := vec3{im.r[0][0], im.r[0][1], im.r[0][2]}
+			meanUp = meanUp.add(vec3{-im.r[1][0], -im.r[1][1], -im.r[1][2]})
+			for a := 0; a < 3; a++ {
+				for b := 0; b < 3; b++ {
+					m[a][b] += right[a] * right[b]
+				}
+			}
+		}
+		vals, vecs := eigenSym(m)
+		// vals ascending: vals[0] the up direction, vals[1] the spread of headings.
+		if vals[1]/n < 0.05 {
+			return meanUp.unit(), 0, false
+		}
+		u := vecs[0]
+		if u.dot(meanUp) < 0 {
+			u = u.scale(-1)
+		}
+		return u, math.Asin(math.Sqrt(math.Max(vals[0], 0)/n)) * 180 / math.Pi, true
+	}
+	for round := 0; round < 10; round++ {
+		up, rollDeg, level = solve()
+		if !level {
+			return up, 0, false, keep
+		}
+		rolls := make([]float64, len(images))
+		var kept []float64
+		for i, im := range images {
+			rolls[i] = math.Asin(math.Min(math.Abs(up.dot(vec3{im.r[0][0], im.r[0][1], im.r[0][2]})), 1)) * 180 / math.Pi
+			if keep[i] {
+				kept = append(kept, rolls[i])
+			}
+		}
+		sort.Float64s(kept)
+		limit := math.Max(5, 4*kept[len(kept)/2])
+		changed, left := false, 0
+		next := make([]bool, len(images))
+		for i := range images {
+			next[i] = rolls[i] <= limit
+			changed = changed || next[i] != keep[i]
+			if next[i] {
+				left++
+			}
+		}
+		if left < 3 || left < len(images)/4 {
+			// most cameras rolled: no gimbal to trust; keep the last answer
+			return up, rollDeg, level, keep
+		}
+		keep = next
+		if !changed {
+			break
+		}
+	}
+	// Upside down (rolled 180°) passes the roll test, its right axis being
+	// horizontal again; its up points the other way. Also a crash frame.
+	for i, im := range images {
+		if keep[i] && up.dot(vec3{-im.r[1][0], -im.r[1][1], -im.r[1][2]}) < 0 {
+			keep[i] = false
+		}
+	}
+	up, rollDeg, level = solve()
+	return up, rollDeg, level, keep
+}
+
+// nearCameras marks the cameras within 10x the median distance of the
+// median centre: the rest are misplaced, not flown.
+func nearCameras(images []modelImage) []bool {
+	var xs, ys, zs []float64
 	for _, im := range images {
-		right := vec3{im.r[0][0], im.r[0][1], im.r[0][2]}
-		camUp := vec3{-im.r[1][0], -im.r[1][1], -im.r[1][2]}
-		meanUp = meanUp.add(camUp)
-		for i := 0; i < 3; i++ {
-			for j := 0; j < 3; j++ {
-				m[i][j] += right[i] * right[j]
+		xs, ys, zs = append(xs, im.c[0]), append(ys, im.c[1]), append(zs, im.c[2])
+	}
+	med := func(v []float64) float64 {
+		w := append([]float64(nil), v...)
+		sort.Float64s(w)
+		return w[len(w)/2]
+	}
+	centre := vec3{med(xs), med(ys), med(zs)}
+	d := make([]float64, len(images))
+	for i, im := range images {
+		d[i] = im.c.sub(centre).norm()
+	}
+	limit := 10 * med(d)
+	near := make([]bool, len(images))
+	for i := range d {
+		near[i] = d[i] <= limit || limit == 0
+	}
+	return near
+}
+
+// medianSlopeFit: the median of the slopes between pairs of points and the
+// median intercept for it (Theil-Sen). Unlike least squares, a few wild
+// points cannot move it. Over 1500 points it uses every k-th pair.
+func medianSlopeFit(xs, ys []float64) (a, b float64) {
+	n := len(xs)
+	step := 1
+	if n > 1500 {
+		step = n / 1500
+	}
+	var slopes []float64
+	for i := 0; i < n; i += step {
+		for j := i + 1; j < n; j += step {
+			if dx := xs[j] - xs[i]; math.Abs(dx) > 1e-9 {
+				slopes = append(slopes, (ys[j]-ys[i])/dx)
 			}
 		}
 	}
-	vals, vecs := eigenSym(m)
-	n := float64(len(images))
-	// vals ascending: vals[0] the up direction, vals[1] the spread of headings.
-	if vals[1]/n < 0.05 {
-		return meanUp.unit(), 0, false
+	if len(slopes) == 0 {
+		return 0, 0
 	}
-	up = vecs[0]
-	if up.dot(meanUp) < 0 {
-		up = up.scale(-1)
+	sort.Float64s(slopes)
+	a = slopes[len(slopes)/2]
+	icept := make([]float64, n)
+	for i := range xs {
+		icept[i] = ys[i] - a*xs[i]
 	}
-	return up, math.Asin(math.Sqrt(math.Max(vals[0], 0)/n)) * 180 / math.Pi, true
+	sort.Float64s(icept)
+	return a, icept[n/2]
 }
 
 // eigenSym: eigenvalues (ascending) and unit eigenvectors of a symmetric
@@ -393,9 +520,11 @@ func fitHeights(images []modelImage, up vec3, m Manifest) (scale, offset float64
 	for i := range keep {
 		keep[i] = true
 	}
-	var a, b float64
-	for round := 0; round < 3; round++ {
-		a, b = lineFit(xs, ys, keep)
+	a, b := medianSlopeFit(xs, ys)
+	for round := 0; round < 5; round++ {
+		if round > 0 {
+			a, b = lineFit(xs, ys, keep)
+		}
 		res := make([]float64, 0, len(xs))
 		for i := range xs {
 			if keep[i] {
@@ -499,7 +628,7 @@ func stddev(v []float64) float64 {
 func (a Alignment) line() string {
 	s := fmt.Sprintf("up from %s", a.From)
 	if a.LevelDeg > 0 {
-		s += fmt.Sprintf(" (roll %.1f° rms)", a.LevelDeg)
+		s += fmt.Sprintf(" (%d of %d cameras, roll %.1f° rms)", a.Level, a.Cameras, a.LevelDeg)
 	}
 	if a.Metric {
 		s += fmt.Sprintf("; metres from %d telemetry heights (r = %.3f, ±%.2f m), take-off at y = 0", a.Samples, a.HeightFit, a.ResidualM)

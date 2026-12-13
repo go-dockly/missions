@@ -38,8 +38,8 @@ type reconstructState struct {
 	// one: a refinement of the same flight is no reason to match again.
 	PriorModel  string    `json:"prior_model,omitempty"`
 	PriorParams []float64 `json:"prior_params,omitempty"`
-	Mapping  string `json:"mapping,omitempty"`
-	Undistor string `json:"undistort,omitempty"`
+	Mapping     string    `json:"mapping,omitempty"`
+	Undistor    string    `json:"undistort,omitempty"`
 }
 
 type ReconstructReport struct {

@@ -291,3 +291,51 @@ func TestAlignPlyFile(t *testing.T) {
 		t.Error("output not where expected")
 	}
 }
+
+// TestAlignSurvivesCrashes reproduces missions/home: a fifth of the frames
+// from a crash (the camera rolled 60-180°, the drone on its side or upside
+// down) and one camera COLMAP put hundreds of units away. Without dropping
+// them, up came out 15° off and the height fit had r = 0.11.
+func TestAlignSurvivesCrashes(t *testing.T) {
+	height := func(i int) float64 { return 4 + 6*math.Sin(float64(i)/15) }
+	model, m, truth := syntheticFlight(t, 200, true, 2.8, height)
+	images, _ := readImagesTXT(model)
+	path := filepath.Join(model, "images.txt")
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := m.Sources[0].Path
+	for k := 0; k < 50; k++ {
+		im := images[k*4]
+		roll := (60 + float64(k%5)*30) * math.Pi / 180 // 60..180 degrees about the view axis
+		rz := mat3{{math.Cos(roll), -math.Sin(roll), 0}, {math.Sin(roll), math.Cos(roll), 0}, {0, 0, 1}}
+		r := matMul(rz, im.r)
+		c := im.c
+		if k == 0 {
+			c = c.add(vec3{120, -80, 260}) // misplaced
+		}
+		q := quatFromMat(r)
+		tt := r.mul(c).scale(-1)
+		name := fmt.Sprintf("dji_0001_crash_%03d.jpg", k)
+		fmt.Fprintf(f, "%d %.17g %.17g %.17g %.17g %.17g %.17g %.17g 1 %s\n\n", 1000+k, q[0], q[1], q[2], q[3], tt[0], tt[1], tt[2], name)
+		m.Frames = append(m.Frames, FrameRecord{Path: "images/" + name, Source: src, TimestampMS: int64(k*4) * 250})
+	}
+	f.Close()
+
+	a, err := computeAlignment(model, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Level != 200 || a.Cameras != 250 || a.LevelDeg > 0.01 {
+		t.Errorf("kept %d of %d cameras, roll %.2f°: want the 200 level ones", a.Level, a.Cameras, a.LevelDeg)
+	}
+	if !a.Metric || math.Abs(a.Sim3.S-2.8)/2.8 > 0.01 {
+		t.Fatalf("scale %.3f (metric %v, %s), want 2.8", a.Sim3.S, a.Metric, a.Note)
+	}
+	for i, im := range images {
+		if p := a.Sim3.apply(im.c); math.Abs(p[1]+truth[i][2]) > 0.2 {
+			t.Fatalf("camera %d at y %.2f, want %.2f", i, p[1], -truth[i][2])
+		}
+	}
+}
