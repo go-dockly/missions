@@ -21,6 +21,8 @@ import (
 //	matching  sequential_matcher (video frames are ordered)
 //	mapping   global_mapper; if it falls apart into pieces (auto), the
 //	          slower incremental mapper as well, and the better model wins
+//	align     up and metres from the cameras and the drone's telemetry
+//	          (align.go), applied with model_transformer
 //	undistort image_undistorter: splat trainers assume a pinhole camera
 //	          and do not undo lens distortion
 //	learn     the calibrated camera goes into cameras.json for next time
@@ -31,6 +33,11 @@ import (
 
 type reconstructState struct {
 	Features string `json:"features,omitempty"`
+	// The camera prior the features were made with. When this dataset's
+	// own run refined the camera in cameras.json, the next run keeps this
+	// one: a refinement of the same flight is no reason to match again.
+	PriorModel  string    `json:"prior_model,omitempty"`
+	PriorParams []float64 `json:"prior_params,omitempty"`
 	Mapping  string `json:"mapping,omitempty"`
 	Undistor string `json:"undistort,omitempty"`
 }
@@ -45,7 +52,8 @@ type ReconstructReport struct {
 	Best        ModelStats   `json:"best"`
 	Coverage    float64      `json:"registered_share"`
 	Camera      *Camera      `json:"camera,omitempty"` // calibrated
-	Output      string       `json:"output"`           // the trainer's input
+	Alignment   *Alignment   `json:"alignment,omitempty"`
+	Output      string       `json:"output"` // the trainer's input
 	Advice      []string     `json:"advice,omitempty"`
 }
 
@@ -55,7 +63,7 @@ type reconstructOptions struct {
 	cameraModel, cameraParams                string
 	overlap                                  int
 	minShare                                 float64
-	learn, force                             bool
+	learn, force, align                      bool
 }
 
 func runReconstruct(args []string) error {
@@ -73,6 +81,7 @@ func runReconstruct(args []string) error {
 	flags.StringVar(&o.cameraParams, "camera-params", "", "with --camera-model, e.g. 1408,960,540,0.03")
 	flags.BoolVar(&o.learn, "learn", true, "store a well-calibrated camera in --cameras")
 	flags.BoolVar(&o.force, "force", false, "redo every stage")
+	flags.BoolVar(&o.align, "align", true, "turn the model upright and into metres (needs drone telemetry for metres)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -133,6 +142,19 @@ func reconstruct(o reconstructOptions, w io.Writer) (ReconstructReport, error) {
 	if err != nil {
 		return rep, err
 	}
+
+	statePath := filepath.Join(o.out, "state.json")
+	var state reconstructState
+	if !o.force {
+		if data, err := os.ReadFile(statePath); err == nil {
+			_ = json.Unmarshal(data, &state)
+		}
+	}
+	if o.cameraModel == "" && prior.Key != "" && state.PriorModel != "" &&
+		cache[prior.Key].Dataset == filepath.ToSlash(o.dataset) {
+		prior.Model, prior.Params = state.PriorModel, state.PriorParams
+		prior.From += "; kept as this dataset's last run used it"
+	}
 	rep.Prior = prior
 	fmt.Fprintf(w, "%s\n%d images; camera: %s\n", rep.Colmap, len(selected), prior.describe())
 	for _, warn := range prior.Warn {
@@ -142,13 +164,6 @@ func reconstruct(o reconstructOptions, w io.Writer) (ReconstructReport, error) {
 		return rep, err
 	}
 
-	statePath := filepath.Join(o.out, "state.json")
-	var state reconstructState
-	if !o.force {
-		if data, err := os.ReadFile(statePath); err == nil {
-			_ = json.Unmarshal(data, &state)
-		}
-	}
 	save := func() error { return writeJSON(statePath, state) }
 
 	images := filepath.Join(o.dataset, "images")
@@ -189,11 +204,20 @@ func reconstruct(o reconstructOptions, w io.Writer) (ReconstructReport, error) {
 			return rep, err
 		}
 		state.Features = featuresKey
+		state.PriorModel, state.PriorParams = prior.Model, prior.Params
 		if err := save(); err != nil {
 			return rep, err
 		}
 	} else {
 		fmt.Fprintln(w, "  features     unchanged, skipped")
+		if state.PriorModel == "" && prior.Model != "" {
+			// a state from before the prior was recorded: the fingerprint
+			// matched, so this is the prior the features were made with
+			state.PriorModel, state.PriorParams = prior.Model, prior.Params
+			if err := save(); err != nil {
+				return rep, err
+			}
+		}
 	}
 
 	mappingKey := fingerprint(featuresKey, o.mapper, fmt.Sprint(o.minShare))
@@ -231,16 +255,61 @@ func reconstruct(o reconstructOptions, w io.Writer) (ReconstructReport, error) {
 	rep.Mapper = filepath.Base(filepath.Dir(rep.Best.Path))
 	rep.Coverage = float64(rep.Best.Registered) / float64(len(selected))
 
-	if state.Undistor != mappingKey || !exists(undist) {
+	// The chosen model as text: its camera, and the poses align reads.
+	calibrated := filepath.Join(o.out, "calibrated")
+	os.RemoveAll(calibrated)
+	if err := copyModel(rep.Best.Path, calibrated); err != nil {
+		return rep, err
+	}
+	if err := c.toText("calibrated", calibrated); err != nil {
+		return rep, err
+	}
+	if cams, err := readCameras(calibrated); err == nil && len(cams) > 0 {
+		rep.Camera = &cams[0]
+	}
+
+	trainInput := rep.Best.Path
+	sim3Path := filepath.Join(o.out, "aligned.sim3")
+	alignKey := "unaligned"
+	if o.align {
+		a, err := computeAlignment(calibrated, manifest)
+		if err != nil {
+			fmt.Fprintf(w, "  align        skipped: %v\n", err)
+			os.Remove(sim3Path)
+		} else {
+			rep.Alignment = &a
+			alignKey = a.Sim3.String()
+			fmt.Fprintf(w, "  align        %s\n", a.line())
+			if err := os.WriteFile(sim3Path, []byte(a.Sim3.String()+"\n"), 0o644); err != nil {
+				return rep, err
+			}
+			trainInput = filepath.Join(sparse, "aligned")
+		}
+	} else {
+		os.Remove(sim3Path)
+	}
+
+	undistortKey := fingerprint(mappingKey, alignKey)
+	if state.Undistor != undistortKey || !exists(undist) {
 		os.RemoveAll(undist)
+		if trainInput != rep.Best.Path {
+			os.RemoveAll(trainInput)
+			if err := os.MkdirAll(trainInput, 0o755); err != nil {
+				return rep, err
+			}
+			if err := c.run("align", "model_transformer", "--input_path", rep.Best.Path,
+				"--output_path", trainInput, "--transform_path", sim3Path); err != nil {
+				return rep, err
+			}
+		}
 		if err := c.run("undistort", "image_undistorter", "--image_path", images,
-			"--input_path", rep.Best.Path, "--output_path", undist, "--output_type", "COLMAP"); err != nil {
+			"--input_path", trainInput, "--output_path", undist, "--output_type", "COLMAP"); err != nil {
 			return rep, err
 		}
 		if err := trainerLayout(c, undist); err != nil {
 			return rep, err
 		}
-		state.Undistor = mappingKey
+		state.Undistor = undistortKey
 		if err := save(); err != nil {
 			return rep, err
 		}
@@ -248,17 +317,6 @@ func reconstruct(o reconstructOptions, w io.Writer) (ReconstructReport, error) {
 		fmt.Fprintln(w, "  undistort    unchanged, skipped")
 	}
 	rep.Output = undist
-
-	// The calibrated camera: the best model's, as text.
-	calibrated := filepath.Join(o.out, "calibrated")
-	os.RemoveAll(calibrated)
-	if err := copyModel(rep.Best.Path, calibrated); err == nil {
-		if err := c.toText("calibrated", calibrated); err == nil {
-			if cams, err := readCameras(calibrated); err == nil && len(cams) > 0 {
-				rep.Camera = &cams[0]
-			}
-		}
-	}
 
 	rep.Advice = advise(rep, manifest, o)
 	if o.learn && prior.Key != "" && rep.Camera != nil && len(rep.Models) > 0 &&
@@ -449,7 +507,13 @@ func printReconstruction(w io.Writer, rep ReconstructReport) {
 	for _, a := range rep.Advice {
 		fmt.Fprintf(w, "advice: %s\n", a)
 	}
+	if rep.Alignment != nil {
+		fmt.Fprintf(w, "Aligned: %s\n", rep.Alignment.line())
+	}
 	fmt.Fprintf(w, "\nTrain on: %s (load the folder in Brush)\nReport:   %s\n", rep.Output, filepath.Join(filepath.Dir(rep.Output), "report.json"))
+	if rep.Alignment != nil {
+		fmt.Fprintf(w, "A splat trained before alignment: collector align-ply --in <file.ply> --sim3 %s\n", filepath.Join(filepath.Dir(rep.Output), "aligned.sim3"))
+	}
 }
 
 func fingerprint(parts ...string) string {

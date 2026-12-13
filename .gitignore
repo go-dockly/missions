@@ -22,3 +22,5 @@ recon/
 target/
 # private test flight: stays local
 missions/home/
+/cmd/collector/collector
+*.patch

@@ -24,6 +24,8 @@ func main() {
 		err = runReconstruct(os.Args[2:])
 	case "run":
 		err = runRun(os.Args[2:])
+	case "align-ply":
+		err = runAlignPly(os.Args[2:])
 	case "help", "-h", "--help":
 		usage()
 		return
@@ -47,6 +49,7 @@ Usage:
   collector analyze     --dataset ./dataset
   collector select      --dataset ./dataset [thresholds]
   collector reconstruct --dataset ./dataset [--mapper auto]
+  collector align-ply   --in splat.ply --sim3 ./dataset/recon/aligned.sim3
 
 extract   samples frames into <dataset>/images and finds shot cuts
 analyze   scores every frame (sharpness, exposure, flatness, hash); cached

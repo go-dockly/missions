@@ -39,6 +39,7 @@ func runRun(args []string) error {
 	flags.StringVar(&o.cameraParams, "camera-params", "", "with --camera-model")
 	flags.BoolVar(&o.learn, "learn", true, "store a well-calibrated camera in --cameras")
 	flags.BoolVar(&o.force, "force", false, "redo every reconstruction stage")
+	flags.BoolVar(&o.align, "align", true, "turn the model upright and into metres")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}

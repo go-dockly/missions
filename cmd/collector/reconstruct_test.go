@@ -263,12 +263,17 @@ case "$cmd" in
     echo "I model.cc:442] Points: 1000" >&2
     echo "I model.cc:450] Mean reprojection error: 0.7px" >&2;;
   image_undistorter)
+    arg --input_path "$@" > "$FAKE_DIR/undistort.input"
     out=$(arg --output_path "$@"); mkdir -p "$out/images" "$out/sparse" "$out/stereo"
     cp "$(arg --input_path "$@")"/*.bin "$out/sparse/"; : > "$out/run-colmap-geometric.sh";;
   model_converter)
     out=$(arg --output_path "$@"); mkdir -p "$out"
     printf '# Camera list\n1 SIMPLE_RADIAL 1920 1080 1407.5 960 540 0.033\n' > "$out/cameras.txt"
-    : > "$out/images.txt"; : > "$out/points3D.txt";;
+    if [ -n "$FAKE_IMAGES" ]; then cp "$FAKE_IMAGES" "$out/images.txt"; else : > "$out/images.txt"; fi
+    : > "$out/points3D.txt";;
+  model_transformer)
+    out=$(arg --output_path "$@"); mkdir -p "$out"; cp "$(arg --input_path "$@")"/*.bin "$out/"
+    cp "$(arg --transform_path "$@")" "$FAKE_DIR/transform.used";;
   *) echo "unknown command $cmd" >&2; exit 2;;
 esac
 `
@@ -368,19 +373,27 @@ func TestReconstructFallsBackAndLearns(t *testing.T) {
 	if err != nil || cache["dji f/1.7 1920x1080"].Params[0] != 1407.5 {
 		t.Fatalf("cameras.json %+v, %v", cache, err)
 	}
-	// ...and since that changes the features' input, redoes everything.
-	if _, err := reconstruct(o, io.Discard); err != nil {
-		t.Fatal(err)
-	}
-	if got := calls(t); !strings.HasPrefix(got, "feature_extractor") {
-		t.Errorf("new prior did not redo features: %s", got)
-	}
-	// Nothing changed now: every stage is skipped.
-	if _, err := reconstruct(o, io.Discard); err != nil {
+	// ...but a refinement learned from this very dataset does not make it
+	// match again: every stage is skipped, with the prior it used.
+	rep, err = reconstruct(o, io.Discard)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if got := calls(t); got != "" {
-		t.Errorf("unchanged run ran: %s", got)
+		t.Errorf("re-run after learning ran: %s", got)
+	}
+	if rep.Prior.Params[0] != 1280 || !strings.Contains(rep.Prior.From, "kept") {
+		t.Errorf("re-run prior %+v", rep.Prior)
+	}
+	// --force starts over from the learned camera.
+	o.force = true
+	if rep, err = reconstruct(o, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	o.force = false
+	args, _ = os.ReadFile(filepath.Join(os.Getenv("FAKE_DIR"), "extractor.args"))
+	if got := calls(t); !strings.HasPrefix(got, "feature_extractor") || !strings.Contains(string(args), "camera_params 1407.5,") {
+		t.Errorf("--force: %s with %s", got, args)
 	}
 	// A new selection redoes it.
 	os.WriteFile(filepath.Join(dir, "selected.txt"), []byte("dji_0003_x_a.jpg\ndji_0003_x_b.jpg\n"), 0o644)
@@ -450,5 +463,63 @@ func TestProgressText(t *testing.T) {
 		if got := progressText(m); got != want {
 			t.Errorf("%q: %q, want %q", line, got, want)
 		}
+	}
+}
+
+func TestReconstructAligns(t *testing.T) {
+	_, bin := fakeDataset(t, 1)
+	model, m, _ := syntheticFlight(t, 60, true, 3, func(i int) float64 { return 2 + float64(i)/5 }) // climbing 0.8 m/s
+	t.Setenv("FAKE_IMAGES", filepath.Join(model, "images.txt"))
+	dir := filepath.Join(t.TempDir(), "flight")
+	os.MkdirAll(filepath.Join(dir, "images"), 0o755)
+	writeJSON(filepath.Join(dir, "manifest.json"), m)
+	var list strings.Builder
+	for _, f := range m.Frames {
+		list.WriteString(strings.TrimPrefix(f.Path, "images/") + "\n")
+	}
+	os.WriteFile(filepath.Join(dir, "selected.txt"), []byte(list.String()), 0o644)
+	t.Setenv("FAKE_GLOBAL", "60")
+	t.Setenv("FAKE_INCREMENTAL", "60")
+	o := reconstructOptions{dataset: dir, out: filepath.Join(dir, "recon"), colmapBin: bin, mapper: "auto",
+		cameras: filepath.Join(t.TempDir(), "cameras.json"), overlap: 20, minShare: 0.9, align: true}
+
+	rep, err := reconstruct(o, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Alignment == nil || !rep.Alignment.Metric || math.Abs(rep.Alignment.Sim3.S-3) > 0.05 {
+		t.Fatalf("alignment %+v", rep.Alignment)
+	}
+	if got := calls(t); !strings.Contains(got, "model_transformer image_undistorter") {
+		t.Errorf("stages: %s", got)
+	}
+	used, _ := os.ReadFile(filepath.Join(os.Getenv("FAKE_DIR"), "transform.used"))
+	if strings.TrimSpace(string(used)) != rep.Alignment.Sim3.String() {
+		t.Errorf("model_transformer got %q", used)
+	}
+	in, _ := os.ReadFile(filepath.Join(os.Getenv("FAKE_DIR"), "undistort.input"))
+	if filepath.Base(strings.TrimSpace(string(in))) != "aligned" {
+		t.Errorf("undistorted %s, not the aligned model", in)
+	}
+	if !exists(filepath.Join(dir, "recon", "aligned.sim3")) {
+		t.Error("no aligned.sim3 for align-ply")
+	}
+
+	if _, err := reconstruct(o, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(t); got != "" {
+		t.Errorf("unchanged run ran: %s", got)
+	}
+
+	o.align = false
+	if _, err := reconstruct(o, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(t); got != "image_undistorter" {
+		t.Errorf("turning alignment off ran: %q", got)
+	}
+	if exists(filepath.Join(dir, "recon", "aligned.sim3")) {
+		t.Error("aligned.sim3 left behind for an unaligned model")
 	}
 }

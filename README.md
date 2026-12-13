@@ -114,9 +114,10 @@ What the first dry run did by hand, in order:
 1. **features**: `feature_extractor` on `selected.txt`, one camera for all images when they come from the same camera, with a starting focal length (below).
 2. **matching**: `sequential_matcher`, each frame against the next `--overlap` (20). `--matcher exhaustive` matches every pair instead: roughly 10× slower (about 25 minutes for 400 frames on an M4 CPU), but it also links views the flight returns to, which joins models that sequential matching leaves in pieces.
 3. **mapping**: `global_mapper`. If its largest model holds less than `--min-registered` (90%) of the images, the incremental `mapper` runs too, and the model with more images wins. `--mapper global|incremental` runs one only.
-4. **undistort**: `image_undistorter` on the chosen model. Splat trainers assume a distortion-free camera.
-5. **layout**: `undistorted/` gets `images/` and `sparse/0/` as a text model, what Brush loads.
-6. **learn**: if at least 80% of the images registered at under 1.5 px, the calibrated camera goes into `cameras.json`.
+4. **align**: the model turned upright and scaled to metres (below), applied with `model_transformer`. `--align=false` skips it.
+5. **undistort**: `image_undistorter` on the chosen model. Splat trainers assume a distortion-free camera.
+6. **layout**: `undistorted/` gets `images/` and `sparse/0/` as a text model, what Brush loads.
+7. **learn**: if at least 80% of the images registered at under 1.5 px, the calibrated camera goes into `cameras.json`.
 
 The starting focal length matters to the global mapper: without one COLMAP guesses 1.2× the image width, rotation averaging throws out good pairs and the model falls apart. It comes from, first found:
 
@@ -129,6 +130,21 @@ The starting focal length matters to the global mapper: without one COLMAP guess
 | none | COLMAP guesses; the report says so |
 
 Sources from different cameras (a drone flight and a YouTube clip) get a camera each and no prior.
+
+### align
+
+COLMAP's model has no up and no unit; sandtable needs +Y up and metres. A drone flight has both:
+
+- **Up.** The gimbal keeps the camera from rolling, so every camera's right axis is horizontal: up is the direction perpendicular to all of them. The summary gives the cameras' roll (well under a degree for a gimbal). A flight that never turned has parallel right axes; up is then the cameras' mean up, tilted by their pitch, and the summary says so.
+- **Metres.** The telemetry's height above take-off against the cameras' heights, fitted over every image (outliers dropped). It needs a few metres of climb, and heights the 1 Hz telemetry can follow; otherwise the model stays upright but unscaled, and the summary says why. Take-off height becomes y = 0.
+
+The transform is written to `recon/aligned.sim3`. A splat trained before alignment needs no retraining for sandtable:
+
+```bash
+./collector align-ply --in export_30000.ply --sim3 missions/home/recon/aligned.sim3   # writes export_30000.aligned.ply
+```
+
+It moves, scales and turns every splat. View-dependent colour (`f_rest_*`) is not rotated: sandtable draws the base colour only; for other viewers, train on the aligned model.
 
 Each stage records its inputs in `state.json`; a new selection or a new camera prior redoes features onwards, a new mapper setting redoes mapping onwards, `--force` redoes everything. `report.json` and the summary say how many images the model holds, in how many pieces, and what to try: extract denser, raise the overlap, or, from the telemetry, fly at more than one height.
 

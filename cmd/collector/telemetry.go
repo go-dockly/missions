@@ -38,11 +38,21 @@ type Telemetry struct {
 	HeightMin *float64 `json:"height_min_m,omitempty"`   // relative to take-off
 	HeightMax *float64 `json:"height_max_m,omitempty"`
 	HasGPS    bool     `json:"has_gps"`
-	Latitude  *float64 `json:"latitude,omitempty"` // --keep-gps only
-	Longitude *float64 `json:"longitude,omitempty"`
+	// Height above take-off over time, for scaling the model to metres
+	// (align.go). Heights only: they say nothing about where the flight was.
+	Heights   []HeightSample `json:"heights,omitempty"`
+	Latitude  *float64       `json:"latitude,omitempty"` // --keep-gps only
+	Longitude *float64       `json:"longitude,omitempty"`
+}
+
+type HeightSample struct {
+	MS int64   `json:"ms"` // video time at the entry's start
+	M  float64 `json:"m"`
 }
 
 type telemetrySample struct {
+	startMS                          int64
+	hasTime                          bool
 	fnum, shutter, iso, dzoom, focal float64
 	lat, lon, height                 float64
 	hasGPS, hasHeight                bool
@@ -137,6 +147,7 @@ var (
 	reLat     = regexp.MustCompile(`(?i)\[latitude\s*:\s*(-?[0-9.]+)`)
 	reLon     = regexp.MustCompile(`(?i)\[longt?itude\s*:\s*(-?[0-9.]+)`) // DJI spells it both ways
 	reHeight  = regexp.MustCompile(`(?i)(?:\bH\s+|\[rel_alt\s*:\s*)(-?[0-9.]+)`)
+	reSRTTime = regexp.MustCompile(`(\d+):(\d+):(\d+)[,.](\d+)\s*-->`)
 )
 
 // parseDJISubtitles reads SRT text into one sample per entry that carries
@@ -195,6 +206,14 @@ func parseDJISubtitles(text string) []telemetrySample {
 		if v, ok := num(reHeight); ok {
 			s.height, s.hasHeight = v, true
 		}
+		if m := reSRTTime.FindStringSubmatch(block); m != nil {
+			h, _ := strconv.Atoi(m[1])
+			mi, _ := strconv.Atoi(m[2])
+			sec, _ := strconv.Atoi(m[3])
+			ms, _ := strconv.Atoi((m[4] + "00")[:3])
+			s.startMS = int64(((h*60+mi)*60+sec)*1000 + ms)
+			s.hasTime = true
+		}
 		if found {
 			out = append(out, s)
 		}
@@ -233,6 +252,11 @@ func summarise(samples []telemetrySample, keepGPS bool) *Telemetry {
 	if h := pick(func(s telemetrySample) (float64, bool) { return s.height, s.hasHeight }); len(h) > 0 {
 		lo, hi := h[0], h[len(h)-1]
 		t.HeightMin, t.HeightMax = &lo, &hi
+	}
+	for _, s := range samples {
+		if s.hasHeight && s.hasTime {
+			t.Heights = append(t.Heights, HeightSample{MS: s.startMS, M: s.height})
+		}
 	}
 	lats := pick(func(s telemetrySample) (float64, bool) { return s.lat, s.hasGPS })
 	t.HasGPS = len(lats) > 0
