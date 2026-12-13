@@ -250,7 +250,7 @@ case "$cmd" in
   -h) echo "COLMAP 4.2.1 (fake)";;
   feature_extractor)
     echo "$@" > "$FAKE_DIR/extractor.args"; : > "$(arg --database_path "$@")";;
-  sequential_matcher|exhaustive_matcher) echo "Processing image [1/4]";;
+  sequential_matcher|exhaustive_matcher) echo "$@" > "$FAKE_DIR/matcher.args"; echo "Processing image [1/4]";;
   global_mapper)
     out=$(arg --output_path "$@")
     model "$out/0" "$FAKE_GLOBAL"; model "$out/1" 3
@@ -442,6 +442,24 @@ func TestReconstructExhaustiveMatcher(t *testing.T) {
 	}
 	if got := calls(t); !strings.HasPrefix(got, "feature_extractor exhaustive_matcher global_mapper") {
 		t.Errorf("switching to exhaustive ran: %s", got)
+	}
+	o.matcher = "loops"
+	if _, err := reconstruct(o, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(t); !strings.HasPrefix(got, "feature_extractor sequential_matcher") {
+		t.Errorf("switching to loops ran: %s", got)
+	}
+	o.vocabTree = "/trees/v.bin"
+	if _, err := reconstruct(o, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if got := calls(t); !strings.HasPrefix(got, "feature_extractor sequential_matcher") {
+		t.Errorf("a new vocabulary tree did not match again: %s", got)
+	}
+	args, _ := os.ReadFile(filepath.Join(os.Getenv("FAKE_DIR"), "matcher.args"))
+	if !strings.Contains(string(args), "--SequentialMatching.loop_detection 1") || !strings.Contains(string(args), "vocab_tree_path /trees/v.bin") {
+		t.Errorf("loops matcher args: %s", args)
 	}
 	o.matcher = "pairs"
 	if _, err := reconstruct(o, io.Discard); err == nil {

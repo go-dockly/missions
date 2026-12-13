@@ -112,7 +112,7 @@ Telemetry GPS is too coarse to help camera poses (1 Hz, about 10 m steps in the 
 What the first dry run did by hand, in order:
 
 1. **features**: `feature_extractor` on `selected.txt`, one camera for all images when they come from the same camera, with a starting focal length (below).
-2. **matching**: `sequential_matcher`, each frame against the next `--overlap` (20). `--matcher exhaustive` matches every pair instead: roughly 10× slower (about 25 minutes for 400 frames on an M4 CPU), but it also links views the flight returns to, which joins models that sequential matching leaves in pieces.
+2. **matching**: `sequential_matcher`, each frame against the next `--overlap` (20). `--matcher loops` adds loop detection: every 10th frame is also matched with the 50 frames that look most like it, from anywhere, which joins separate clips and places the flight returns to in minutes (COLMAP 3.12+ downloads its vocabulary tree; `--vocab-tree` gives a file instead). `--matcher exhaustive` matches every pair instead: roughly 10× slower (about 25 minutes for 400 frames on an M4 CPU), but it also links views the flight returns to, which joins models that sequential matching leaves in pieces.
 3. **mapping**: `global_mapper`. If its largest model holds less than `--min-registered` (90%) of the images, the incremental `mapper` runs too, and the model with more images wins. `--mapper global|incremental` runs one only.
 4. **align**: the model turned upright and scaled to metres (below), applied with `model_transformer`. `--align=false` skips it.
 5. **undistort**: `image_undistorter` on the chosen model. Splat trainers assume a distortion-free camera.

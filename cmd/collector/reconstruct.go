@@ -59,7 +59,7 @@ type ReconstructReport struct {
 
 type reconstructOptions struct {
 	dataset, out, colmapBin, mapper, cameras string
-	matcher                                  string
+	matcher, vocabTree                       string
 	cameraModel, cameraParams                string
 	overlap                                  int
 	minShare                                 float64
@@ -74,7 +74,8 @@ func runReconstruct(args []string) error {
 	flags.StringVar(&o.colmapBin, "colmap", "colmap", "colmap executable (4.0 or later)")
 	flags.StringVar(&o.mapper, "mapper", "auto", "global, incremental, or auto: global, then incremental if global registers too few")
 	flags.Float64Var(&o.minShare, "min-registered", 0.9, "auto: share of images the global model must hold")
-	flags.StringVar(&o.matcher, "matcher", "sequential", "sequential (fast, neighbours only) or exhaustive (every pair: finds revisits, about 10x slower)")
+	flags.StringVar(&o.matcher, "matcher", "sequential", "sequential (neighbours only), loops (sequential plus the most similar frames anywhere: joins clips and revisits in minutes), or exhaustive (every pair: thorough, hours for many frames)")
+	flags.StringVar(&o.vocabTree, "vocab-tree", "", "loops: COLMAP vocabulary tree file (default: COLMAP downloads its own)")
 	flags.IntVar(&o.overlap, "overlap", 20, "sequential matching: neighbours each frame is matched with")
 	flags.StringVar(&o.cameras, "cameras", "cameras.json", "cache of calibrated cameras, read and updated")
 	flags.StringVar(&o.cameraModel, "camera-model", "", "force a COLMAP camera model, e.g. SIMPLE_RADIAL")
@@ -107,9 +108,9 @@ func (o *reconstructOptions) check() error {
 	switch o.matcher {
 	case "":
 		o.matcher = "sequential"
-	case "sequential", "exhaustive":
+	case "sequential", "loops", "exhaustive":
 	default:
-		return fmt.Errorf("--matcher %q: want sequential or exhaustive", o.matcher)
+		return fmt.Errorf("--matcher %q: want sequential, loops or exhaustive", o.matcher)
 	}
 	return nil
 }
@@ -174,8 +175,11 @@ func reconstruct(o reconstructOptions, w io.Writer) (ReconstructReport, error) {
 	// features + matching: one fingerprint, because new features invalidate
 	// every match in the database.
 	matching := o.matcher
-	if matching == "sequential" {
+	if matching != "exhaustive" {
 		matching += fmt.Sprint(o.overlap)
+	}
+	if o.matcher == "loops" {
+		matching += o.vocabTree
 	}
 	featuresKey := fingerprint(strings.Join(selected, "\n"), prior.Model, formatParams(prior.Params),
 		fmt.Sprint(prior.Single), matching)
@@ -197,8 +201,17 @@ func reconstruct(o reconstructOptions, w io.Writer) (ReconstructReport, error) {
 			return rep, err
 		}
 		matchArgs := []string{"sequential_matcher", "--database_path", db, "--SequentialMatching.overlap", fmt.Sprint(o.overlap)}
-		if o.matcher == "exhaustive" {
+		switch o.matcher {
+		case "exhaustive":
 			matchArgs = []string{"exhaustive_matcher", "--database_path", db}
+		case "loops":
+			// Every 10th frame is also matched with the 50 frames that look
+			// most like it, wherever they are: other clips, returns to a
+			// place. COLMAP 3.12+ downloads and caches its vocabulary tree.
+			matchArgs = append(matchArgs, "--SequentialMatching.loop_detection", "1")
+			if o.vocabTree != "" {
+				matchArgs = append(matchArgs, "--SequentialMatching.vocab_tree_path", o.vocabTree)
+			}
 		}
 		if err := c.run("matching", matchArgs...); err != nil {
 			return rep, err
@@ -469,10 +482,14 @@ func advise(rep ReconstructReport, m Manifest, o reconstructOptions) []string {
 		if d, err := time.ParseDuration(m.Interval); err == nil && d > 0 {
 			denser = "--interval " + (d / 2).String()
 		}
-		if o.matcher == "sequential" {
-			out = append(out, fmt.Sprintf("only %.0f%% of the images are in the largest model (%d model(s) from the %s mapper): try --matcher exhaustive, which also matches views the flight returns to; or extract denser (%s)",
+		switch o.matcher {
+		case "sequential":
+			out = append(out, fmt.Sprintf("only %.0f%% of the images are in the largest model (%d model(s) from the %s mapper): try --matcher loops, which also matches other clips and views the flight returns to; or extract denser (%s)",
 				rep.Coverage*100, pieces, rep.Mapper, denser))
-		} else {
+		case "loops":
+			out = append(out, fmt.Sprintf("only %.0f%% of the images are in the largest model (%d model(s) from the %s mapper): try --matcher exhaustive (every pair: slow, but misses nothing); or extract denser (%s)",
+				rep.Coverage*100, pieces, rep.Mapper, denser))
+		default:
 			out = append(out, fmt.Sprintf("only %.0f%% of the images are in the largest model (%d model(s) from the %s mapper), even matching every pair: some stretches of the flight share no view with the rest; extract denser (%s) or capture them again",
 				rep.Coverage*100, pieces, rep.Mapper, denser))
 		}
