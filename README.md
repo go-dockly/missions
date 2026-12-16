@@ -1,6 +1,6 @@
 # missions
 
-Reference material for commandos missions, and `collector`: a Go CLI that turns reference videos into a small, sharp, non-redundant image set and, through COLMAP, into camera poses a Gaussian-splat trainer (Brush) can load.
+Reference material for commandos missions, and `collector`: a Go CLI that turns reference videos into a small, sharp, non-redundant image set and, through COLMAP, into camera poses a splat trainer can load.
 
 - `missions/<name>/`: mission notes, source links and datasets
 - `docs/footage.md`: what footage helps a reconstruction, and how to mix sources
@@ -22,7 +22,7 @@ One command, video to a model to train on:
 ./collector run --input missions/home --dataset missions/home
 ```
 
-then load `missions/home/recon/undistorted` in Brush. Every step is skipped or cached when its input has not changed, so re-running after a tweak redoes only what it must. Step by step, for tuning:
+then load `missions/home/recon/undistorted` in eg Brush. Every step is skipped or cached when its input has not changed, so re-running after a tweak redoes only what it must. Step by step, for tuning:
 
 ```bash
 D=missions/gorgopotamos/dataset
@@ -127,9 +127,9 @@ The starting focal length matters to the global mapper: without one COLMAP guess
 | `cameras.json` | a camera with the same telemetry key (`dji f/1.7 1920x1080`) and frame size was calibrated before |
 | telemetry | the 35 mm-equivalent focal length × width / 36 |
 | DJI default | DJI telemetry without one: 24 mm |
-| none | COLMAP guesses; the report says so |
+| none | COLMAP guesses; the report says |
 
-Sources from different cameras (a drone flight and a YouTube clip) get a camera each and no prior.
+Sources from different cameras (a drone flight / a YouTube clip) get a camera each and no prior.
 
 ### align
 
